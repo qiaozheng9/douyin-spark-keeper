@@ -70,6 +70,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.sparkkeeper.android.data.SparkSettings
 import com.sparkkeeper.android.douyin.MAX_CUSTOM_MESSAGE_LENGTH
+import com.sparkkeeper.android.scheduler.AutoStartHelper
+import com.sparkkeeper.android.scheduler.AutoStartStatus
 import com.sparkkeeper.android.scheduler.SparkScheduler
 import com.sparkkeeper.android.ui.theme.SparkCardBg
 import com.sparkkeeper.android.ui.theme.SparkDanger
@@ -115,6 +117,7 @@ fun ScheduleScreen(
     }
     val hasExactAlarmPerm = remember(permRefreshTick) { SparkScheduler.canScheduleExact(context) }
     val ignoringBatteryOpt = remember(permRefreshTick) { isIgnoringBatteryOptimization(context) }
+    val autoStartStatus = remember(permRefreshTick) { AutoStartHelper.queryStatus(context) }
 
     Column(
         modifier = Modifier
@@ -336,7 +339,7 @@ fun ScheduleScreen(
                     )
                 }
                 Text(
-                    text = "平时不常驻耗电，仅在定时点唤醒发送；建议开启以下 3 项权限防止被系统省电策略拦截：",
+                    text = "平时不常驻耗电，仅在定时点唤醒发送；建议开启以下 4 项权限，划掉后台卡片后也能准点自动发送：",
                     fontSize = 12.sp,
                     lineHeight = 18.sp,
                     color = SparkMuted,
@@ -356,9 +359,16 @@ fun ScheduleScreen(
                 )
                 PermissionCheckRow(
                     title = "忽略电池优化",
-                    subtitle = "避免熄屏休眠后被国产 ROM 拦截定时任务",
+                    subtitle = "避免熄屏休眠后被系统省电策略拦截",
                     granted = ignoringBatteryOpt,
                     onAction = { openBatteryOptimizationSettings(context) },
+                )
+                PermissionCheckRow(
+                    title = "后台自启动权限",
+                    subtitle = "划掉后台任务卡片后仍能到点唤醒（直达系统自启动页）",
+                    granted = autoStartStatus == AutoStartStatus.GRANTED,
+                    actionLabel = if (autoStartStatus == AutoStartStatus.UNKNOWN) "去设置" else "去开启",
+                    onAction = { AutoStartHelper.openAutoStartSettings(context) },
                 )
             }
         }
@@ -420,6 +430,7 @@ private fun PermissionCheckRow(
     title: String,
     subtitle: String,
     granted: Boolean,
+    actionLabel: String = "去开启",
     onAction: () -> Unit,
 ) {
     Row(
@@ -449,7 +460,7 @@ private fun PermissionCheckRow(
                 shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(1.dp, SparkPrimary),
             ) {
-                Text("去开启", fontSize = 12.sp, color = SparkPrimary)
+                Text(actionLabel, fontSize = 12.sp, color = SparkPrimary)
             }
         } else {
             Text("已就绪", fontSize = 12.sp, color = SparkSuccess, fontWeight = FontWeight.Medium)
