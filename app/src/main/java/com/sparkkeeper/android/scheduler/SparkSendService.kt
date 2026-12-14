@@ -60,12 +60,13 @@ class SparkSendService : Service() {
                     )
                 }
 
+                val isAlert = summary.needsRelogin || summary.failed > 0 || summary.uncertain > 0
                 val title = when {
                     summary.needsRelogin -> "火花管家 · 登录状态需要重新验证"
                     summary.failed > 0 || summary.uncertain > 0 -> "火花管家 · 今日续火花部分异常"
                     else -> "火花管家 · 续火花完成"
                 }
-                NotificationHelper.notifyResult(this@SparkSendService, title, summary.toDisplayString())
+                NotificationHelper.notifyResult(this@SparkSendService, title, summary.toDisplayString(), isAlert = isAlert)
             } finally {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf(startId)
