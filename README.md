@@ -4,7 +4,7 @@
 
 **装在手机里的抖音自动续火花小助手——纯本地运行 · 零服务器 · 免费开源**
 
-[![Platform](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white)](https://github.com/qiaozheng9/auto-douyin-spark)
+[![Platform](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white)](https://github.com/qiaozheng9/douyin-spark-keeper)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?logo=kotlin&logoColor=white)](https://kotlinlang.org)
 [![Privacy](https://img.shields.io/badge/Server-Zero%20%2F%20Local%20Only-C74724)](#%E9%9A%90%E7%A7%81%E4%B8%8E%E5%AE%89%E5%85%A8)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -102,11 +102,11 @@
 
 ## 📦 获取安装与自行编译
 
-- **直接下载**：前往本仓库 [Actions](https://github.com/qiaozheng9/auto-douyin-spark/actions) 最新一次构建的 Artifacts 或 Releases 下载 APK 安装（支持 Android 8.0 及以上）。
+- **直接下载**：前往本仓库 [Actions](https://github.com/qiaozheng9/douyin-spark-keeper/actions) 最新一次构建的 Artifacts 或 [Releases](https://github.com/qiaozheng9/douyin-spark-keeper/releases) 下载 APK 安装（支持 Android 8.0 及以上）。
 - **自行编译**（JDK 17+ / Android SDK 34）：
   ```bash
-  git clone -b android-opensource https://github.com/qiaozheng9/auto-douyin-spark.git
-  cd auto-douyin-spark
+  git clone https://github.com/qiaozheng9/douyin-spark-keeper.git
+  cd douyin-spark-keeper
   ./gradlew testDebugUnitTest assembleDebug
   ```
 
