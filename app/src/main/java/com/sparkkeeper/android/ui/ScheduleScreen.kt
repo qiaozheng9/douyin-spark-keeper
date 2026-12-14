@@ -1,14 +1,5 @@
 package com.sparkkeeper.android.ui
 
-import android.Manifest
-import android.annotation.SuppressLint
-import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.net.Uri
-import android.os.Build
-import android.os.PowerManager
-import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -28,10 +19,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BatteryChargingFull
-import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -42,7 +32,6 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -50,7 +39,6 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -59,19 +47,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.sparkkeeper.android.data.SparkSettings
 import com.sparkkeeper.android.douyin.MAX_CUSTOM_MESSAGE_LENGTH
-import com.sparkkeeper.android.scheduler.AutoStartHelper
-import com.sparkkeeper.android.scheduler.AutoStartStatus
-import com.sparkkeeper.android.scheduler.SparkScheduler
 import com.sparkkeeper.android.ui.theme.SparkCardBg
 import com.sparkkeeper.android.ui.theme.SparkDanger
 import com.sparkkeeper.android.ui.theme.SparkDivider
@@ -81,42 +61,20 @@ import com.sparkkeeper.android.ui.theme.SparkPageBg
 import com.sparkkeeper.android.ui.theme.SparkPeachBg
 import com.sparkkeeper.android.ui.theme.SparkPrimary
 import com.sparkkeeper.android.ui.theme.SparkSuccess
-import com.sparkkeeper.android.ui.theme.SparkWarn
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ScheduleScreen(
     settings: SparkSettings,
     nextScheduledMillis: Long?,
+    keepAliveState: KeepAliveCheckState,
     onSaveSchedule: (enabled: Boolean, startHour: Int) -> Unit,
     onSaveMessages: (messages: List<String>, randomMode: Boolean) -> Unit,
-    onRequestNotificationPermission: () -> Unit,
+    onOpenKeepAlive: () -> Unit,
 ) {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-
     var selectedHour by remember(settings.sendStartHour) { mutableIntStateOf(settings.sendStartHour) }
     var editingMessageIndex by remember { mutableStateOf<Int?>(null) } // -1 means adding new
     var messageDraft by remember { mutableStateOf("") }
-
-    var permRefreshTick by remember { mutableIntStateOf(0) }
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                permRefreshTick++
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    val hasNotificationPerm = remember(permRefreshTick) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) true
-        else ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-    }
-    val hasExactAlarmPerm = remember(permRefreshTick) { SparkScheduler.canScheduleExact(context) }
-    val ignoringBatteryOpt = remember(permRefreshTick) { isIgnoringBatteryOptimization(context) }
-    val autoStartStatus = remember(permRefreshTick) { AutoStartHelper.queryStatus(context) }
 
     Column(
         modifier = Modifier
@@ -310,65 +268,52 @@ fun ScheduleScreen(
             }
         }
 
-        // 3. Background reliability / permissions guide
+        // 3. Shortcut card to dedicated KeepAlive tab
         Card(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
+            onClick = onOpenKeepAlive,
+            shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(containerColor = SparkCardBg),
             border = BorderStroke(1.dp, SparkDivider),
             elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
         ) {
-            Column(
-                modifier = Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Icon(
                         Icons.Default.BatteryChargingFull,
                         contentDescription = null,
-                        tint = SparkPrimary,
+                        tint = if (keepAliveState.allKnownReady) SparkSuccess else SparkPrimary,
                         modifier = Modifier.size(20.dp),
                     )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "定时防杀后台检查",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = SparkInk,
-                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = "后台防杀与自启动设置",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SparkInk,
+                        )
+                        Text(
+                            text = if (keepAliveState.allKnownReady) {
+                                "保活权限已就绪，点击查看详情"
+                            } else {
+                                "还有 ${keepAliveState.missingCoreCount} 项权限待开启，点击一键配置"
+                            },
+                            fontSize = 12.sp,
+                            color = if (keepAliveState.allKnownReady) SparkSuccess else SparkPrimary,
+                        )
+                    }
                 }
-                Text(
-                    text = "平时不常驻耗电，仅在定时点唤醒发送；建议开启以下 4 项权限，划掉后台卡片后也能准点自动发送：",
-                    fontSize = 12.sp,
-                    lineHeight = 18.sp,
-                    color = SparkMuted,
-                )
-
-                PermissionCheckRow(
-                    title = "系统通知权限",
-                    subtitle = "用于展示发送进度与掉线提醒",
-                    granted = hasNotificationPerm,
-                    onAction = onRequestNotificationPermission,
-                )
-                PermissionCheckRow(
-                    title = "精确闹钟权限",
-                    subtitle = "确保在设定时段准点唤醒",
-                    granted = hasExactAlarmPerm,
-                    onAction = { openExactAlarmSettings(context) },
-                )
-                PermissionCheckRow(
-                    title = "忽略电池优化",
-                    subtitle = "避免熄屏休眠后被系统省电策略拦截",
-                    granted = ignoringBatteryOpt,
-                    onAction = { openBatteryOptimizationSettings(context) },
-                )
-                PermissionCheckRow(
-                    title = "后台自启动权限",
-                    subtitle = "划掉后台任务卡片后仍能到点唤醒（直达系统自启动页）",
-                    granted = autoStartStatus == AutoStartStatus.GRANTED,
-                    actionLabel = if (autoStartStatus == AutoStartStatus.UNKNOWN) "去设置" else "去开启",
-                    onAction = { AutoStartHelper.openAutoStartSettings(context) },
-                )
+                Icon(Icons.Default.ChevronRight, contentDescription = null, tint = SparkMuted)
             }
         }
     }
@@ -421,86 +366,5 @@ fun ScheduleScreen(
                 }
             },
         )
-    }
-}
-
-@Composable
-private fun PermissionCheckRow(
-    title: String,
-    subtitle: String,
-    granted: Boolean,
-    actionLabel: String = "去开启",
-    onAction: () -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Row(
-            modifier = Modifier.weight(1f),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Icon(
-                imageVector = if (granted) Icons.Default.CheckCircle else Icons.Default.Warning,
-                contentDescription = null,
-                tint = if (granted) SparkSuccess else SparkWarn,
-                modifier = Modifier.size(18.dp),
-            )
-            Column {
-                Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = SparkInk)
-                Text(subtitle, fontSize = 11.sp, color = SparkMuted)
-            }
-        }
-        if (!granted) {
-            OutlinedButton(
-                onClick = onAction,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, SparkPrimary),
-            ) {
-                Text(actionLabel, fontSize = 12.sp, color = SparkPrimary)
-            }
-        } else {
-            Text("已就绪", fontSize = 12.sp, color = SparkSuccess, fontWeight = FontWeight.Medium)
-        }
-    }
-}
-
-private fun isIgnoringBatteryOptimization(context: Context): Boolean {
-    val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-    return pm.isIgnoringBatteryOptimizations(context.packageName)
-}
-
-private fun openExactAlarmSettings(context: Context) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
-            data = Uri.parse("package:${context.packageName}")
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-        }
-        try {
-            context.startActivity(intent)
-        } catch (_: Exception) {
-        }
-    }
-}
-
-@SuppressLint("BatteryLife")
-private fun openBatteryOptimizationSettings(context: Context) {
-    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-        data = Uri.parse("package:${context.packageName}")
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK
-    }
-    try {
-        context.startActivity(intent)
-    } catch (_: Exception) {
-        try {
-            context.startActivity(
-                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                },
-            )
-        } catch (_: Exception) {
-        }
     }
 }
