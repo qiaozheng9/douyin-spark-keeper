@@ -13,13 +13,10 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -27,8 +24,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -38,8 +37,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -50,6 +48,9 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimeInput
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -80,23 +81,26 @@ import com.sparkkeeper.android.ui.theme.SparkInk
 import com.sparkkeeper.android.ui.theme.SparkMuted
 import com.sparkkeeper.android.ui.theme.SparkPageBg
 import com.sparkkeeper.android.ui.theme.SparkPeachBg
+import com.sparkkeeper.android.ui.theme.SparkPeachBorder
 import com.sparkkeeper.android.ui.theme.SparkPrimary
 import com.sparkkeeper.android.ui.theme.SparkSuccess
 import com.sparkkeeper.android.ui.theme.SparkWarn
+import java.time.ZonedDateTime
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ScheduleScreen(
     settings: SparkSettings,
     nextScheduledMillis: Long?,
-    onSaveSchedule: (enabled: Boolean, startHour: Int) -> Unit,
+    onSaveSchedule: (enabled: Boolean, startHour: Int, minute: Int) -> Unit,
     onSaveMessages: (messages: List<String>, randomMode: Boolean) -> Unit,
     onRequestNotificationPermission: () -> Unit,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    var selectedHour by remember(settings.sendStartHour) { mutableIntStateOf(settings.sendStartHour) }
+    var showTimePicker by remember { mutableStateOf(false) }
+    var useKeyboardInput by remember { mutableStateOf(false) }
     var editingMessageIndex by remember { mutableStateOf<Int?>(null) } // -1 means adding new
     var messageDraft by remember { mutableStateOf("") }
 
@@ -134,7 +138,7 @@ fun ScheduleScreen(
             color = SparkInk,
         )
 
-        // 1. Schedule card
+        // 1. Exact minute schedule card
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
@@ -160,9 +164,9 @@ fun ScheduleScreen(
                         )
                         Text(
                             text = if (nextScheduledMillis != null) {
-                                "下次预计：${formatDateTime(nextScheduledMillis)}（北京时间）"
+                                "下次触发：${formatDateTime(nextScheduledMillis)}（北京时间）"
                             } else {
-                                "开启后将在所选小时段内自动唤醒发送一次"
+                                "开启后将按设定时间准点唤醒发送"
                             },
                             fontSize = 12.sp,
                             color = SparkMuted,
@@ -170,38 +174,82 @@ fun ScheduleScreen(
                     }
                     Switch(
                         checked = settings.scheduleEnabled,
-                        onCheckedChange = { enabled -> onSaveSchedule(enabled, selectedHour) },
+                        onCheckedChange = { enabled ->
+                            onSaveSchedule(enabled, settings.sendStartHour, settings.sendMinute)
+                        },
                         colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = SparkPrimary),
                     )
                 }
 
                 HorizontalDivider(color = SparkDivider)
 
-                Text(
-                    text = "选择发送时段（北京时间整点 1 小时窗口）",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = SparkInk,
-                )
-
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                // Exact HH:mm display + click to edit
+                Surface(
+                    onClick = { showTimePicker = true },
+                    shape = RoundedCornerShape(14.dp),
+                    color = SparkPeachBg,
+                    border = BorderStroke(1.dp, SparkPeachBorder),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    for (hour in 0..23) {
-                        val label = "%02d:00".format(hour)
-                        FilterChip(
-                            selected = selectedHour == hour,
-                            onClick = {
-                                selectedHour = hour
-                                onSaveSchedule(settings.scheduleEnabled, hour)
-                            },
-                            label = { Text(label, fontSize = 12.sp) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = SparkPeachBg,
-                                selectedLabelColor = SparkPrimary,
-                            ),
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Default.AccessTime,
+                                contentDescription = null,
+                                tint = SparkPrimary,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text("每日发送时间（精确到分钟）", fontSize = 12.sp, color = SparkMuted)
+                                Text(
+                                    text = settings.windowLabel,
+                                    fontSize = 26.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = SparkInk,
+                                )
+                            }
+                        }
+                        Text(
+                            text = "点击修改",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SparkPrimary,
                         )
+                    }
+                }
+
+                // Quick test button: set to 2 minutes from now and enable
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val target = ZonedDateTime.now(SparkScheduler.BEIJING_ZONE)
+                                .plusMinutes(2)
+                                .withSecond(0)
+                                .withNano(0)
+                            onSaveSchedule(true, target.hour, target.minute)
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, SparkPrimary),
+                    ) {
+                        Icon(
+                            Icons.Default.Bolt,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = SparkPrimary,
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("设为 2 分钟后（快速测试）", fontSize = 12.sp, color = SparkPrimary)
                     }
                 }
             }
@@ -353,7 +401,7 @@ fun ScheduleScreen(
                 )
                 PermissionCheckRow(
                     title = "精确闹钟权限",
-                    subtitle = "确保在设定时段准点唤醒",
+                    subtitle = "确保在设定时间准点唤醒",
                     granted = hasExactAlarmPerm,
                     onAction = { openExactAlarmSettings(context) },
                 )
@@ -372,6 +420,52 @@ fun ScheduleScreen(
                 )
             }
         }
+    }
+
+    if (showTimePicker) {
+        val pickerState = rememberTimePickerState(
+            initialHour = settings.sendStartHour,
+            initialMinute = settings.sendMinute,
+            is24Hour = true,
+        )
+        AlertDialog(
+            onDismissRequest = { showTimePicker = false },
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("选择发送时间（北京时间）", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    TextButton(onClick = { useKeyboardInput = !useKeyboardInput }) {
+                        Text(if (useKeyboardInput) "切表盘" else "键盘输入", fontSize = 12.sp, color = SparkPrimary)
+                    }
+                }
+            },
+            text = {
+                if (useKeyboardInput) {
+                    TimeInput(state = pickerState)
+                } else {
+                    TimePicker(state = pickerState)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSaveSchedule(settings.scheduleEnabled, pickerState.hour, pickerState.minute)
+                        showTimePicker = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SparkPrimary),
+                ) {
+                    Text("确定")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTimePicker = false }) {
+                    Text("取消")
+                }
+            },
+        )
     }
 
     editingMessageIndex?.let { idx ->

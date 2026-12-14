@@ -32,6 +32,7 @@ class SparkAlarmReceiver : BroadcastReceiver() {
                                 context = context.applicationContext,
                                 enabled = true,
                                 startHour = settings.sendStartHour,
+                                minute = settings.sendMinute,
                                 lastScheduledRunDate = settings.lastScheduledRunDate,
                             )
                         }

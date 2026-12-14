@@ -56,6 +56,7 @@ class SparkSendService : Service() {
                         context = this@SparkSendService,
                         enabled = true,
                         startHour = settings.sendStartHour,
+                        minute = settings.sendMinute,
                         lastScheduledRunDate = settings.lastScheduledRunDate,
                     )
                 }

@@ -10,6 +10,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -128,6 +129,15 @@ fun LoginWebViewScreen(
     var isVerifying by remember { mutableStateOf(false) }
     var verifyAttemptedBinding by remember { mutableStateOf("") }
     var redirectedToChatAfterLogin by remember { mutableStateOf(false) }
+
+    BackHandler {
+        val wv = webViewRef
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack()
+        } else {
+            onBack()
+        }
+    }
 
     fun probeCredentials(manualTrigger: Boolean) {
         val wv = webViewRef ?: return

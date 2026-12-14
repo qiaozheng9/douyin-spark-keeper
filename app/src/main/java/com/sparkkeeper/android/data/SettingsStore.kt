@@ -20,7 +20,8 @@ private val Context.sparkDataStore: DataStore<Preferences> by preferencesDataSto
 
 data class SparkSettings(
     val scheduleEnabled: Boolean = false,
-    val sendStartHour: Int = 21, // 0..23 Beijing time; window is [hour:00, (hour+1)%24:00)
+    val sendStartHour: Int = 21, // 0..23 Beijing time
+    val sendMinute: Int = 0, // 0..59 Beijing time
     val customMessages: List<String> = listOf(DEFAULT_GREETING),
     val randomMessageMode: Boolean = false,
     val lastSyncAtMillis: Long = 0L,
@@ -29,11 +30,7 @@ data class SparkSettings(
     val lastScheduledRunDate: String = "",
 ) {
     val windowLabel: String
-        get() {
-            val start = "%02d:00".format(sendStartHour.coerceIn(0, 23))
-            val end = "%02d:00".format((sendStartHour.coerceIn(0, 23) + 1) % 24)
-            return "$start – $end"
-        }
+        get() = "%02d:%02d".format(sendStartHour.coerceIn(0, 23), sendMinute.coerceIn(0, 59))
 
     fun pickMessage(indexSeed: Int): String {
         val valid = customMessages.map { it.trim() }.filter { it.isNotEmpty() }
@@ -48,6 +45,7 @@ class SettingsStore(private val context: Context) {
     private object Keys {
         val SCHEDULE_ENABLED = booleanPreferencesKey("schedule_enabled")
         val SEND_START_HOUR = intPreferencesKey("send_start_hour")
+        val SEND_MINUTE = intPreferencesKey("send_minute")
         val CUSTOM_MESSAGES = stringPreferencesKey("custom_messages_json")
         val RANDOM_MESSAGE_MODE = booleanPreferencesKey("random_message_mode")
         val LAST_SYNC_AT = longPreferencesKey("last_sync_at")
@@ -60,6 +58,7 @@ class SettingsStore(private val context: Context) {
         SparkSettings(
             scheduleEnabled = prefs[Keys.SCHEDULE_ENABLED] ?: false,
             sendStartHour = (prefs[Keys.SEND_START_HOUR] ?: 21).coerceIn(0, 23),
+            sendMinute = (prefs[Keys.SEND_MINUTE] ?: 0).coerceIn(0, 59),
             customMessages = parseMessages(prefs[Keys.CUSTOM_MESSAGES]),
             randomMessageMode = prefs[Keys.RANDOM_MESSAGE_MODE] ?: false,
             lastSyncAtMillis = prefs[Keys.LAST_SYNC_AT] ?: 0L,
@@ -71,10 +70,20 @@ class SettingsStore(private val context: Context) {
 
     suspend fun current(): SparkSettings = settingsFlow.first()
 
-    suspend fun updateSchedule(enabled: Boolean, startHour: Int) {
+    suspend fun updateSchedule(enabled: Boolean, startHour: Int, minute: Int) {
+        val safeHour = startHour.coerceIn(0, 23)
+        val safeMinute = minute.coerceIn(0, 59)
         context.sparkDataStore.edit { prefs ->
+            val oldHour = prefs[Keys.SEND_START_HOUR] ?: 21
+            val oldMinute = prefs[Keys.SEND_MINUTE] ?: 0
             prefs[Keys.SCHEDULE_ENABLED] = enabled
-            prefs[Keys.SEND_START_HOUR] = startHour.coerceIn(0, 23)
+            prefs[Keys.SEND_START_HOUR] = safeHour
+            prefs[Keys.SEND_MINUTE] = safeMinute
+            // When user explicitly changes the target time, allow today's new time to fire
+            // (per-friend daily quota in Room still strictly prevents duplicate messages).
+            if (oldHour != safeHour || oldMinute != safeMinute) {
+                prefs[Keys.LAST_SCHEDULED_DATE] = ""
+            }
         }
     }
 

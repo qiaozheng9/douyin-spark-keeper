@@ -4,8 +4,10 @@ import android.Manifest
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.History
@@ -17,14 +19,17 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -41,6 +46,7 @@ import com.sparkkeeper.android.ui.theme.SparkKeeperTheme
 import com.sparkkeeper.android.ui.theme.SparkMuted
 import com.sparkkeeper.android.ui.theme.SparkPeachBg
 import com.sparkkeeper.android.ui.theme.SparkPrimary
+import kotlinx.coroutines.launch
 
 private enum class MainTab(val label: String, val icon: ImageVector) {
     HOME("首页", Icons.Default.Home),
@@ -64,6 +70,7 @@ class MainActivity : ComponentActivity() {
                             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                         }
                     },
+                    onExitApp = { finish() },
                 )
             }
         }
@@ -73,6 +80,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun SparkKeeperRoot(
     onRequestNotificationPermission: () -> Unit,
+    onExitApp: () -> Unit,
     vm: SparkViewModel = viewModel(),
 ) {
     val session by vm.session.collectAsStateWithLifecycle()
@@ -87,7 +95,9 @@ private fun SparkKeeperRoot(
 
     var currentTab by remember { mutableStateOf(MainTab.HOME) }
     var showLoginScreen by remember { mutableStateOf(false) }
+    var lastBackPressAt by remember { mutableLongStateOf(0L) }
     val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
         vm.toastEvents.collect { msg ->
@@ -103,6 +113,29 @@ private fun SparkKeeperRoot(
             },
         )
         return
+    }
+
+    // Intercept system back button:
+    // - On non-home tabs: navigate back to Home tab first.
+    // - On Home tab: require double-press within 2 seconds to exit.
+    BackHandler {
+        if (currentTab != MainTab.HOME) {
+            currentTab = MainTab.HOME
+        } else {
+            val now = System.currentTimeMillis()
+            if (now - lastBackPressAt < 2_000L) {
+                onExitApp()
+            } else {
+                lastBackPressAt = now
+                scope.launch {
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                    snackbarHostState.showSnackbar(
+                        message = "再按一次返回键退出火花管家",
+                        duration = SnackbarDuration.Short,
+                    )
+                }
+            }
+        }
     }
 
     Scaffold(
@@ -127,7 +160,7 @@ private fun SparkKeeperRoot(
             }
         },
     ) { padding ->
-        androidx.compose.foundation.layout.Box(modifier = Modifier.padding(padding)) {
+        Box(modifier = Modifier.padding(padding)) {
             when (currentTab) {
                 MainTab.HOME -> HomeScreen(
                     session = session,
@@ -161,7 +194,7 @@ private fun SparkKeeperRoot(
                 MainTab.SCHEDULE -> ScheduleScreen(
                     settings = settings,
                     nextScheduledMillis = vm.nextScheduledMillis(settings),
-                    onSaveSchedule = { enabled, hour -> vm.saveSchedule(enabled, hour) },
+                    onSaveSchedule = { enabled, hour, minute -> vm.saveSchedule(enabled, hour, minute) },
                     onSaveMessages = { msgs, random -> vm.saveMessages(msgs, random) },
                     onRequestNotificationPermission = onRequestNotificationPermission,
                 )
