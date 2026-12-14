@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.SparkKeeper" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">#F8F9FB</item>
+        <item name="android:navigationBarColor">#FFFFFF</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>
