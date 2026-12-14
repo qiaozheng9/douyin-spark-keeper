@@ -194,7 +194,7 @@ private fun SparkKeeperRoot(
                 MainTab.SCHEDULE -> ScheduleScreen(
                     settings = settings,
                     nextScheduledMillis = vm.nextScheduledMillis(settings),
-                    onSaveSchedule = { enabled, hour, minute -> vm.saveSchedule(enabled, hour, minute) },
+                    onSaveSchedule = { enabled, hour -> vm.saveSchedule(enabled, hour) },
                     onSaveMessages = { msgs, random -> vm.saveMessages(msgs, random) },
                     onRequestNotificationPermission = onRequestNotificationPermission,
                 )

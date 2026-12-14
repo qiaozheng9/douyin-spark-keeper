@@ -9,6 +9,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import kotlin.math.abs
 
 object SparkScheduler {
     const val ACTION_SCHEDULED_SPARK = "com.sparkkeeper.android.ACTION_SCHEDULED_SPARK"
@@ -19,28 +20,40 @@ object SparkScheduler {
         LocalDate.ofInstant(now, BEIJING_ZONE).toString()
 
     /**
-     * Compute the exact next trigger timestamp (epoch millis) in Beijing time for `hour:minute:00`.
-     * If today's target minute has not passed yet and today's scheduled run has not completed,
-     * schedules for today at `hour:minute:00`; otherwise schedules for tomorrow at `hour:minute:00`.
+     * Compute the next trigger timestamp (epoch millis) in Beijing time for the chosen
+     * 1-hour window `[startHour:00, startHour:59]`.
+     * Uses a deterministic minute offset inside the hour (5..45) per day so sends look
+     * natural and avoid synchronized top-of-the-hour bursts.
      */
     fun computeNextTriggerMillis(
         startHour: Int,
-        minute: Int,
         lastScheduledRunDate: String,
         now: Instant = Instant.now(),
     ): Long {
-        val h = startHour.coerceIn(0, 23)
-        val m = minute.coerceIn(0, 59)
+        val hour = startHour.coerceIn(0, 23)
         val zonedNow = now.atZone(BEIJING_ZONE)
         val today = zonedNow.toLocalDate()
         val todayStr = today.toString()
 
-        val todayTarget: ZonedDateTime = today.atTime(h, m, 0).atZone(BEIJING_ZONE)
-        val target = if (lastScheduledRunDate != todayStr && zonedNow.isBefore(todayTarget)) {
-            todayTarget
-        } else {
-            today.plusDays(1).atTime(h, m, 0).atZone(BEIJING_ZONE)
+        val todayWindowStart = today.atTime(hour, 0).atZone(BEIJING_ZONE)
+        val todayWindowEnd = todayWindowStart.plusHours(1)
+
+        val candidateDate = when {
+            lastScheduledRunDate == todayStr -> today.plusDays(1)
+            zonedNow.isBefore(todayWindowStart) -> today
+            zonedNow.isBefore(todayWindowEnd) -> {
+                val soon = zonedNow.plusMinutes(2)
+                return if (soon.isBefore(todayWindowEnd.minusMinutes(1))) {
+                    soon.toInstant().toEpochMilli()
+                } else {
+                    zonedNow.plusSeconds(30).toInstant().toEpochMilli()
+                }
+            }
+            else -> today.plusDays(1)
         }
+
+        val minuteOffset = 5 + (abs(candidateDate.toString().hashCode()) % 41) // 5..45
+        val target: ZonedDateTime = candidateDate.atTime(hour, minuteOffset).atZone(BEIJING_ZONE)
         return target.toInstant().toEpochMilli()
     }
 
@@ -54,7 +67,6 @@ object SparkScheduler {
         context: Context,
         enabled: Boolean,
         startHour: Int,
-        minute: Int,
         lastScheduledRunDate: String,
     ): Long? {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
@@ -62,7 +74,7 @@ object SparkScheduler {
         alarmManager.cancel(pendingIntent)
         if (!enabled) return null
 
-        val triggerAtMillis = computeNextTriggerMillis(startHour, minute, lastScheduledRunDate)
+        val triggerAtMillis = computeNextTriggerMillis(startHour, lastScheduledRunDate)
         if (canScheduleExact(context)) {
             alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
         } else {

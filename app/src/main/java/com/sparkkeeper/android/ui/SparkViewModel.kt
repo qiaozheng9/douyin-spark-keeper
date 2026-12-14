@@ -118,18 +118,17 @@ class SparkViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun saveSchedule(enabled: Boolean, startHour: Int, minute: Int) {
+    fun saveSchedule(enabled: Boolean, startHour: Int) {
         viewModelScope.launch {
             if (enabled && session.value == null) {
                 _toastEvents.tryEmit("请先登录抖音账号再开启定时任务")
                 return@launch
             }
-            val nextMillis = repo.saveSchedule(enabled, startHour, minute)
-            val label = "%02d:%02d".format(startHour.coerceIn(0, 23), minute.coerceIn(0, 59))
+            val nextMillis = repo.saveSchedule(enabled, startHour)
             if (enabled && nextMillis != null) {
-                _toastEvents.tryEmit("定时已开启，下次将在 ${formatDateTime(nextMillis)} 自动发送")
+                _toastEvents.tryEmit("定时任务已开启")
             } else {
-                _toastEvents.tryEmit("时间已保存为 $label（定时未开启）")
+                _toastEvents.tryEmit("定时任务已暂停")
             }
         }
     }
@@ -168,6 +167,6 @@ class SparkViewModel(application: Application) : AndroidViewModel(application) {
 
     fun nextScheduledMillis(s: SparkSettings): Long? {
         if (!s.scheduleEnabled) return null
-        return SparkScheduler.computeNextTriggerMillis(s.sendStartHour, s.sendMinute, s.lastScheduledRunDate)
+        return SparkScheduler.computeNextTriggerMillis(s.sendStartHour, s.lastScheduledRunDate)
     }
 }

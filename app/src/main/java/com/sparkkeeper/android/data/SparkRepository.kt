@@ -90,7 +90,6 @@ class SparkRepository(
                 context = context,
                 enabled = true,
                 startHour = settings.sendStartHour,
-                minute = settings.sendMinute,
                 lastScheduledRunDate = settings.lastScheduledRunDate,
             )
         }
@@ -134,7 +133,7 @@ class SparkRepository(
         SparkScheduler.cancel(context)
         val currentSettings = settingsStore.current()
         if (currentSettings.scheduleEnabled) {
-            settingsStore.updateSchedule(false, currentSettings.sendStartHour, currentSettings.sendMinute)
+            settingsStore.updateSchedule(false, currentSettings.sendStartHour)
         }
         withContext(Dispatchers.Main) {
             try {
@@ -248,14 +247,13 @@ class SparkRepository(
         conversationDao.updateAlias(uid, alias.trim().take(50))
     }
 
-    suspend fun saveSchedule(enabled: Boolean, startHour: Int, minute: Int): Long? {
-        settingsStore.updateSchedule(enabled, startHour, minute)
+    suspend fun saveSchedule(enabled: Boolean, startHour: Int): Long? {
+        settingsStore.updateSchedule(enabled, startHour)
         val settings = settingsStore.current()
         return SparkScheduler.scheduleNext(
             context = context,
             enabled = enabled,
             startHour = settings.sendStartHour,
-            minute = settings.sendMinute,
             lastScheduledRunDate = settings.lastScheduledRunDate,
         )
     }
