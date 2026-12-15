@@ -15,8 +15,11 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -24,16 +27,22 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.time.Instant
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Base64
 
 /**
- * Renews server_cert and Douyin's short-lived `identity_security_token` (15-minute TTL)
+ * Renews `msToken`, `server_cert`, and Douyin's short-lived `identity_security_token` (15-minute TTL)
  * completely on-device without Node.js.
  *
- * Uses the same two SHA-256-pinned public web security scripts as the verified backend
- * (`webmssdk.es5.js` + `bdms.1.0.1.19-fix.01.js`) inside an offline, sandboxed offscreen WebView
- * strictly to compute the `a_bogus` query parameter; all network requests are blocked inside the
- * signing WebView and performed explicitly via OkHttp with strict host/path allowlists.
+ * Mirrors the production-verified backend flow (`sdk_signer.py` + `login_api_session.py`):
+ * 1. Runs SHA-256-pinned `webmssdk` + `bdms` inside an offline sandboxed WebView to capture
+ *    the official `mssdk.bytedance.com/web/r/token` payload and refresh `msToken`.
+ * 2. Calls `/passport/ticket_guard/get_client_cert/` to refresh `server_cert`, ticket data,
+ *    and sync server clock from the HTTP `Date` header.
+ * 3. Verifies IM session health (`cmd 203`) so genuine logouts are distinguished from token issues.
+ * 4. Signs `/passport/safe/get_identity_security_token/` with fresh `msToken` + `a_bogus`
+ *    and server-synced `bd-ticket-guard-*` headers.
  */
 class IdentityTokenRefresher(
     private val context: Context,
@@ -42,6 +51,25 @@ class IdentityTokenRefresher(
     private val prepareMutex = Mutex()
     private val sdkDir: File
         get() = File(context.filesDir, "douyin-sdk-cache")
+
+    private data class SdkXhrRequest(
+        val url: String,
+        val method: String,
+        val contentType: String,
+        val body: String,
+    )
+
+    private data class WebViewSignResult(
+        val signedUrl: String,
+        val sdkRequests: List<SdkXhrRequest>,
+    )
+
+    private data class ServerClock(
+        val serverEpochSec: Long,
+        val capturedAtMs: Long,
+    ) {
+        fun nowEpochSec(): Long = serverEpochSec + ((System.currentTimeMillis() - capturedAtMs) / 1000L)
+    }
 
     suspend fun refreshIdentity(session: DouyinSession): DouyinSession {
         session.requireSendKeys()
@@ -58,16 +86,17 @@ class IdentityTokenRefresher(
                 put("bd-ticket-guard-web-version", 2)
             }.toString().toByteArray(Charsets.UTF_8),
         )
-        cookieMap.putIfAbsent("bd_ticket_guard_client_data", clientDataCookie)
-        cookieMap.putIfAbsent("bd_ticket_guard_client_web_domain", "2")
+        // Always refresh ticket-guard client cookies to match the current signing key (mirrors login_api_session.py)
+        cookieMap["bd_ticket_guard_client_data"] = clientDataCookie
+        cookieMap["bd_ticket_guard_client_web_domain"] = "2"
 
-        // Ensure msToken exists (anonymous bootstrap cookie for bdms)
-        if (cookieMap["msToken"].isNullOrBlank()) {
-            initializeAnonymousToken(cookieMap, session.userAgent)
-        }
+        // Step 0: Prepare pinned SDK assets and refresh `msToken` via mssdk.bytedance.com/web/r/token
+        prepareSdkAssets(session.userAgent)
+        refreshMsToken(cookieMap, session.userAgent)
 
-        // Step 1: Refresh server_cert (and capture any refreshed ticket_guard server data)
+        // Step 1: Refresh server_cert (and capture any refreshed ticket_guard server data + server clock)
         var currentProtect = session.protect
+        var serverClock: ServerClock? = null
         val certResponse = requestPassport(
             method = "POST",
             path = CERT_PATH,
@@ -78,13 +107,14 @@ class IdentityTokenRefresher(
             signedUrlOverride = null,
             acceptTicket = true,
             expectedPublicB64 = publicB64,
+            serverClock = null,
+            onServerClock = { serverClock = it },
             onTicketCaptured = { currentProtect = it },
         )
         val newServerCert = certResponse.optString("server_cert", "").ifBlank { session.serverCert }
         if (newServerCert.isBlank()) {
             throw ImApiException("无法获取私信签名证书，请重新登录抖音", halt = true, failureCode = "cert_missing")
         }
-        // Verify server cert is valid EC public key
         TicketSigner.parseEcPublicKey(newServerCert)
 
         val updatedSession = session.copy(
@@ -93,8 +123,10 @@ class IdentityTokenRefresher(
             cookies = cookieMap.entries.map { DouyinCookie(it.key, it.value) },
         )
 
-        // Step 2: Prepare pinned SDK assets & compute `a_bogus` in an offline sandboxed WebView
-        prepareSdkAssets(session.userAgent)
+        // Step 2: Verify the IM session itself is still logged in before requesting identity token
+        DouyinImClient(updatedSession, httpClient).health()
+
+        // Step 3: Compute `a_bogus` with the freshly refreshed `msToken` inside the offline WebView sandbox
         val identityFields = linkedMapOf(
             "scene" to "web_im",
             "auto_retry_req" to "0",
@@ -106,19 +138,20 @@ class IdentityTokenRefresher(
             path = IDENTITY_PATH,
             params = BASE_PASSPORT_PARAMS + identityFields,
             body = null,
-            now = Instant.now(),
+            now = serverClock?.let { Instant.ofEpochSecond(it.nowEpochSec()) } ?: Instant.now(),
         )
         val unsignedUrl = buildUrl(IDENTITY_PATH, sig.query)
         val anonymousCookies = cookieMap.filterKeys { it in ANONYMOUS_COOKIE_NAMES }
-        val signedUrl = signUrlInOffscreenWebView(
+        val signedResult = signUrlInOffscreenWebView(
             url = unsignedUrl,
+            expectedPath = IDENTITY_PATH,
             method = "GET",
             body = "",
             anonymousCookies = anonymousCookies,
             userAgent = session.userAgent,
         )
 
-        // Step 3: Call get_identity_security_token with both `a_bogus` and `ticket_headers`
+        // Step 4: Call get_identity_security_token with both `a_bogus` and server-clock-synced `ticket_headers`
         val tokenData = requestPassport(
             method = "GET",
             path = IDENTITY_PATH,
@@ -126,10 +159,12 @@ class IdentityTokenRefresher(
             cookieMap = cookieMap,
             userAgent = session.userAgent,
             signingSession = updatedSession,
-            signedUrlOverride = signedUrl,
+            signedUrlOverride = signedResult.signedUrl,
             precomputedAidHeader = sig.headers["x-tt-passport-aid-sign"],
             acceptTicket = false,
             expectedPublicB64 = publicB64,
+            serverClock = serverClock,
+            onServerClock = {},
             onTicketCaptured = {},
         )
 
@@ -152,21 +187,64 @@ class IdentityTokenRefresher(
         )
     }
 
-    private suspend fun initializeAnonymousToken(cookieMap: MutableMap<String, String>, userAgent: String) =
-        withContext(Dispatchers.IO) {
-            val req = Request.Builder()
-                .url("$DOUYIN_ORIGIN/chat/")
-                .header("User-Agent", userAgent)
-                .get()
-                .build()
-            try {
-                httpClient.newCall(req).execute().use { resp ->
-                    captureSetCookies(resp.headers("Set-Cookie"), cookieMap)
+    /**
+     * Refreshes `msToken` via `https://mssdk.bytedance.com/web/r/token` using the SDK's own
+     * XHR initialization payload (mirrors `SdkSigner.initialize_token` in backend/douyin/sdk_signer.py).
+     */
+    private suspend fun refreshMsToken(cookieMap: MutableMap<String, String>, userAgent: String) {
+        try {
+            val anonymousCookies = cookieMap.filterKeys { it in ANONYMOUS_COOKIE_NAMES }
+            val probeResult = signUrlInOffscreenWebView(
+                url = "$DOUYIN_ORIGIN$QR_PROBE_PATH?aid=6383",
+                expectedPath = QR_PROBE_PATH,
+                method = "GET",
+                body = "",
+                anonymousCookies = anonymousCookies,
+                userAgent = userAgent,
+            )
+            val tokenReq = probeResult.sdkRequests.firstOrNull { req ->
+                val parsed = runCatching { req.url.toHttpUrl() }.getOrNull()
+                parsed != null &&
+                    parsed.scheme == "https" &&
+                    parsed.host == "mssdk.bytedance.com" &&
+                    parsed.encodedPath == "/web/r/token" &&
+                    req.method.equals("POST", ignoreCase = true) &&
+                    req.body.length <= 65536
+            } ?: return
+
+            withContext(Dispatchers.IO) {
+                val mediaType = tokenReq.contentType
+                    .takeIf { it.isNotBlank() && !it.contains('\r') && !it.contains('\n') }
+                    ?.let { runCatching { it.toMediaType() }.getOrNull() }
+                    ?: "text/plain; charset=utf-8".toMediaType()
+
+                val cookieHeader = cookieMap
+                    .filterKeys { it in ANONYMOUS_COOKIE_NAMES }
+                    .entries.joinToString("; ") { "${it.key}=${it.value}" }
+
+                val reqBuilder = Request.Builder()
+                    .url(tokenReq.url)
+                    .header("User-Agent", userAgent)
+                    .header("Origin", DOUYIN_ORIGIN)
+                    .header("Referer", "$DOUYIN_ORIGIN/chat/")
+                    .post(tokenReq.body.toByteArray(Charsets.UTF_8).toRequestBody(mediaType))
+                if (cookieHeader.isNotBlank()) {
+                    reqBuilder.header("Cookie", cookieHeader)
                 }
-            } catch (_: Exception) {
-                // Non-fatal: bdms can still run with existing cookies
+
+                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    val freshToken = resp.header("x-ms-token").orEmpty().trim()
+                    if (resp.code == 200 && freshToken.length in 20..8192 &&
+                        !freshToken.contains('\r') && !freshToken.contains('\n') && !freshToken.contains(';')
+                    ) {
+                        cookieMap["msToken"] = freshToken
+                    }
+                }
             }
+        } catch (_: Exception) {
+            // Best-effort refresh: if mssdk endpoint fails transiently, keep existing msToken
         }
+    }
 
     private suspend fun prepareSdkAssets(userAgent: String) = prepareMutex.withLock {
         withContext(Dispatchers.IO) {
@@ -207,21 +285,23 @@ class IdentityTokenRefresher(
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun signUrlInOffscreenWebView(
         url: String,
+        expectedPath: String,
         method: String,
         body: String,
         anonymousCookies: Map<String, String>,
         userAgent: String,
-    ): String {
+    ): WebViewSignResult {
         val webmssdkJs = withContext(Dispatchers.IO) { File(sdkDir, PINNED_SDK_ASSETS[0].fileName).readText(Charsets.UTF_8) }
         val bdmsJs = withContext(Dispatchers.IO) { File(sdkDir, PINNED_SDK_ASSETS[1].fileName).readText(Charsets.UTF_8) }
         val cookieJson = JSONObject(anonymousCookies).toString()
         val inputJson = JSONObject().apply {
             put("url", url)
+            put("expectedPath", expectedPath)
             put("method", method)
             put("body", body)
         }.toString()
 
-        val resultDeferred = CompletableDeferred<String>()
+        val resultDeferred = CompletableDeferred<WebViewSignResult>()
 
         withContext(Dispatchers.Main) {
             val webView = WebView(context.applicationContext)
@@ -235,9 +315,30 @@ class IdentityTokenRefresher(
                 }
                 val bridge = object {
                     @JavascriptInterface
-                    fun onSigned(signedUrl: String) {
-                        if (!resultDeferred.isCompleted) {
-                            resultDeferred.complete(signedUrl)
+                    fun onSigned(payloadJson: String) {
+                        if (resultDeferred.isCompleted) return
+                        try {
+                            val obj = JSONObject(payloadJson)
+                            val signedUrl = obj.optString("url", "")
+                            val xhrArr = obj.optJSONArray("sdk_requests") ?: JSONArray()
+                            val xhrs = buildList {
+                                for (i in 0 until xhrArr.length()) {
+                                    val item = xhrArr.optJSONObject(i) ?: continue
+                                    add(
+                                        SdkXhrRequest(
+                                            url = item.optString("url", ""),
+                                            method = item.optString("method", "GET"),
+                                            contentType = item.optString("contentType", ""),
+                                            body = item.optString("body", ""),
+                                        ),
+                                    )
+                                }
+                            }
+                            resultDeferred.complete(WebViewSignResult(signedUrl, xhrs))
+                        } catch (e: Exception) {
+                            resultDeferred.completeExceptionally(
+                                ImApiException("本地签名解析失败", halt = true, failureCode = "sdk_sign_parse"),
+                            )
                         }
                     }
 
@@ -290,14 +391,14 @@ class IdentityTokenRefresher(
             }
         }
 
-        val signed = resultDeferred.await()
-        val parsed = signed.toHttpUrl()
+        val result = resultDeferred.await()
+        val parsed = result.signedUrl.toHttpUrl()
         if (parsed.scheme != "https" || parsed.host != "www.douyin.com" ||
-            parsed.encodedPath != IDENTITY_PATH || parsed.queryParameter("a_bogus").isNullOrBlank()
+            parsed.encodedPath != expectedPath || parsed.queryParameter("a_bogus").isNullOrBlank()
         ) {
             throw ImApiException("安全签名结果校验未通过", halt = true, failureCode = "sdk_sign_invalid")
         }
-        return signed
+        return result
     }
 
     private fun buildSignerHtml(
@@ -314,19 +415,79 @@ class IdentityTokenRefresher(
             <script>
             (function() {
               try {
-                var cookies = $cookieJson;
-                for (var k in cookies) {
-                  if (Object.prototype.hasOwnProperty.call(cookies, k)) {
-                    document.cookie = k + '=' + cookies[k] + '; path=/';
+                // Isolate document.cookie inside this sandbox so stale global WebView cookies never leak in
+                var cookieStore = new Map();
+                var initialCookies = $cookieJson;
+                for (var k in initialCookies) {
+                  if (Object.prototype.hasOwnProperty.call(initialCookies, k)) {
+                    cookieStore.set(k, String(initialCookies[k]));
                   }
                 }
+                try {
+                  Object.defineProperty(document, 'cookie', {
+                    configurable: true,
+                    get: function() {
+                      var arr = [];
+                      cookieStore.forEach(function(v, key) { arr.push(key + '=' + v); });
+                      return arr.join('; ');
+                    },
+                    set: function(val) {
+                      var pair = String(val).split(';')[0];
+                      var idx = pair.indexOf('=');
+                      if (idx > 0) cookieStore.set(pair.slice(0, idx).trim(), pair.slice(idx + 1));
+                    }
+                  });
+                } catch (e) {
+                  // Fallback if document.cookie is non-configurable
+                  for (var ck in initialCookies) {
+                    if (Object.prototype.hasOwnProperty.call(initialCookies, ck)) {
+                      document.cookie = ck + '=' + initialCookies[ck] + '; path=/';
+                    }
+                  }
+                }
+
                 window.__sparkSigned = null;
-                var origFetch = window.fetch;
+                window.__sparkXhrs = [];
+                var expectedPath = ($inputJson).expectedPath;
+
+                // Capture XHR calls (e.g. mssdk.bytedance.com/web/r/token) without letting them hit network
+                var OrigXHR = window.XMLHttpRequest;
+                function MockXHR() {
+                  this.readyState = 0;
+                  this.status = 0;
+                  this.responseText = '';
+                  this._headers = {};
+                }
+                MockXHR.prototype.open = function(method, url) {
+                  this._method = method;
+                  try { this._url = new URL(url, 'https://www.douyin.com/chat/').href; } catch (e) { this._url = String(url); }
+                  this.readyState = 1;
+                };
+                MockXHR.prototype.setRequestHeader = function(k, v) {
+                  this._headers[String(k).toLowerCase()] = String(v);
+                };
+                MockXHR.prototype.getAllResponseHeaders = function() { return ''; };
+                MockXHR.prototype.getResponseHeader = function() { return null; };
+                MockXHR.prototype.addEventListener = function() {};
+                MockXHR.prototype.removeEventListener = function() {};
+                MockXHR.prototype.abort = function() {};
+                MockXHR.prototype.send = function(body) {
+                  if (window.__sparkXhrs.length < 16) {
+                    window.__sparkXhrs.push({
+                      url: this._url || '',
+                      method: this._method || 'GET',
+                      contentType: this._headers['content-type'] || '',
+                      body: typeof body === 'string' ? body : ''
+                    });
+                  }
+                };
+                window.XMLHttpRequest = MockXHR;
+
                 window.fetch = function(resource, options) {
                   try {
                     var rawUrl = (typeof resource === 'string') ? resource : (resource && resource.url ? resource.url : '');
                     var abs = new URL(rawUrl, 'https://www.douyin.com/chat/');
-                    if (abs.pathname === '$IDENTITY_PATH' && abs.searchParams.get('a_bogus')) {
+                    if (abs.pathname === expectedPath && abs.searchParams.get('a_bogus')) {
                       window.__sparkSigned = abs.href;
                     }
                   } catch (e) {}
@@ -354,7 +515,10 @@ class IdentityTokenRefresher(
                     });
                     Promise.resolve(req).catch(function() {}).finally(function() {
                       if (window.__sparkSigned) {
-                        window.SparkSignerBridge.onSigned(window.__sparkSigned);
+                        window.SparkSignerBridge.onSigned(JSON.stringify({
+                          url: window.__sparkSigned,
+                          sdk_requests: window.__sparkXhrs || []
+                        }));
                       } else {
                         window.SparkSignerBridge.onError('no_a_bogus');
                       }
@@ -362,7 +526,7 @@ class IdentityTokenRefresher(
                   } catch (e) {
                     window.SparkSignerBridge.onError('invoke:' + e);
                   }
-                }, 120);
+                }, 150);
               } catch (e) {
                 if (window.SparkSignerBridge) window.SparkSignerBridge.onError('init:' + e);
               }
@@ -383,6 +547,8 @@ class IdentityTokenRefresher(
         precomputedAidHeader: String? = null,
         acceptTicket: Boolean,
         expectedPublicB64: String,
+        serverClock: ServerClock?,
+        onServerClock: (ServerClock) -> Unit,
         onTicketCaptured: (TicketProtect) -> Unit,
     ): JSONObject = withContext(Dispatchers.IO) {
         val (url, aidSign) = if (signedUrlOverride != null && precomputedAidHeader != null) {
@@ -392,7 +558,7 @@ class IdentityTokenRefresher(
                 path = path,
                 params = if (method == "GET") BASE_PASSPORT_PARAMS + fields else BASE_PASSPORT_PARAMS,
                 body = if (method == "POST") fields else null,
-                now = Instant.now(),
+                now = serverClock?.let { Instant.ofEpochSecond(it.nowEpochSec()) } ?: Instant.now(),
             )
             buildUrl(path, sig.query) to sig.headers["x-tt-passport-aid-sign"].orEmpty()
         }
@@ -410,7 +576,8 @@ class IdentityTokenRefresher(
             .header("x-tt-passport-csrf-token", cookieMap["passport_csrf_token"].orEmpty())
 
         if (signingSession != null) {
-            for ((k, v) in TicketSigner.ticketHeaders(signingSession, path)) {
+            val ts = serverClock?.nowEpochSec() ?: (System.currentTimeMillis() / 1000L)
+            for ((k, v) in TicketSigner.ticketHeaders(signingSession, path, ts)) {
                 builder.header(k, v)
             }
         }
@@ -424,6 +591,12 @@ class IdentityTokenRefresher(
         }
 
         httpClient.newCall(builder.build()).execute().use { resp ->
+            resp.header("Date")?.let { dateHeader ->
+                runCatching {
+                    val sec = ZonedDateTime.parse(dateHeader, DateTimeFormatter.RFC_1123_DATE_TIME).toEpochSecond()
+                    onServerClock(ServerClock(sec, System.currentTimeMillis()))
+                }
+            }
             captureSetCookies(resp.headers("Set-Cookie"), cookieMap)
             if (acceptTicket) {
                 captureTicket(resp.header("bd-ticket-guard-server-data"), cookieMap["bd_ticket_guard_server_data"], expectedPublicB64, onTicketCaptured)
@@ -446,10 +619,11 @@ class IdentityTokenRefresher(
                 ?: throw ImApiException("抖音认证响应缺少 data 字段", halt = true)
             val errCode = data.optInt("error_code", 0)
             if (errCode != 0) {
-                val msg = if (errCode == 2046) {
-                    "抖音触发二次安全验证（2046），请在登录页重新验证"
-                } else {
-                    "认证刷新被拒绝（错误码 $errCode），请重新登录"
+                val stageTag = if (path == CERT_PATH) "证书" else "身份令牌"
+                val msg = when (errCode) {
+                    2046 -> "抖音触发二次安全验证（2046），请在登录页重新验证"
+                    3 -> "登录凭据已失效或${stageTag}校验未通过（错误码 3），请重新登录"
+                    else -> "${stageTag}刷新被拒绝（错误码 $errCode），请重新登录"
                 }
                 throw ImApiException(msg, halt = true, failureCode = "passport_$errCode")
             }
@@ -526,6 +700,7 @@ class IdentityTokenRefresher(
     companion object {
         const val CERT_PATH = "/passport/ticket_guard/get_client_cert/"
         const val IDENTITY_PATH = "/passport/safe/get_identity_security_token/"
+        private const val QR_PROBE_PATH = "/passport/web/get_qrcode/"
 
         private val ANONYMOUS_COOKIE_NAMES = setOf("msToken", "ttwid", "odin_tt", "__ac_nonce", "__ac_referer")
 
